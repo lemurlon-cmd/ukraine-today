@@ -7,7 +7,9 @@ from zoneinfo import ZoneInfo
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 import webbrowser
 import os
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+HISTORY_FILE = Path("news_history.json")
+KEEP_DAYS = 365  # Зберігати історію 1 рік (для тижня просто зміни на 7)
 from difflib import SequenceMatcher
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -111,6 +113,54 @@ STOPWORDS = {
     "буде", "будет", "будуть", "будут", "одночасно", "близько", "місце", "месте",
     "голова", "глава", "підписатися", "надіслати", "новину",
 }
+
+def load_history() -> list[dict]:
+    if not HISTORY_FILE.exists():
+        return []
+    try:
+        return json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+
+def merge_and_save_history(new_items: list[dict]) -> list[dict]:
+    """Об'єднує нові новини зі старими, прибирає дублікати та чистить старше KEEP_DAYS."""
+    old_items = load_history()
+    cutoff = datetime.now(timezone.utc) - timedelta(days=KEEP_DAYS)
+
+    by_key: dict[str, dict] = {}
+    for item in old_items + new_items:
+        # Унікальний ключ: посилання на пост (або заголовок + джерело)
+        key = item.get("url") or f"{item.get('source', '')}|{item.get('title', '')}"
+        if not key:
+            continue
+
+        # Якщо запис уже є, новіший перезапише старіший
+        by_key[key] = item
+
+    # Фільтруємо за датою (залишаємо лише не старші за KEEP_DAYS)
+    kept = []
+    for item in by_key.values():
+        raw_dt = item.get("date") or item.get("published") or ""
+        if raw_dt:
+            try:
+                dt = datetime.fromisoformat(str(raw_dt).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                if dt < cutoff:
+                    continue
+            except ValueError:
+                pass
+        kept.append(item)
+
+    # Сортуємо: найсвіжіші зверху
+    kept.sort(key=lambda x: str(x.get("date") or x.get("published") or ""), reverse=True)
+
+    HISTORY_FILE.write_text(
+        json.dumps(kept, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return kept
 
 
 def load_cache() -> dict:
