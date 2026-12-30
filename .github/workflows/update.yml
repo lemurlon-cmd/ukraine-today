@@ -2,7 +2,7 @@ name: Update site hourly
 
 on:
   schedule:
-    - cron: "0 * * * *"   # Запуск щогодини о :00
+    - cron: '*/30 * * * *'   # Запуск щогодини о :00
   workflow_dispatch:       # Дозволяє запускати вручну кнопкою
 
 permissions:
