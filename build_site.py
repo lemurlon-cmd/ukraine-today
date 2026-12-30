@@ -1053,7 +1053,7 @@ def main() -> None:
 
     print(f"[5/5] Готово! Відкриваю сайт: {index_path}")
    if not os.environ.get("GITHUB_ACTIONS"):
-    webbrowser.open(index_path.as_uri())
+        webbrowser.open(index_path.as_uri())
 
 
 if __name__ == "__main__":
