@@ -371,7 +371,7 @@ def fetch_youtube_rss(feed_url: str, limit: int = 15) -> list[dict]:
             "id": video_id,
             "raw_title": title,
             "raw_desc": cleaned_desc or "Детальніше дивіться у відеовипуску.",
-            "thumb": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+            "thumb": f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg",
             "url": f"https://www.youtube.com/watch?v={video_id}",
             "date_label": date_label,
             "date_iso": date_iso,
@@ -845,7 +845,6 @@ def render_post_page(post: dict, logo_file: str | None) -> str:
 
 
 def render_news_page(tg_news: list[dict], logo_file: str | None) -> str:
-    # У HTML одразу кладемо лише перші NEWS_PER_PAGE новин — сторінка літає навіть при 10 000+ записів у архіві
     items_html = []
     for n in tg_news[:NEWS_PER_PAGE]:
         cat = n["category"]
@@ -1030,7 +1029,9 @@ def render_index(hero: dict | None, posts: list[dict], tg_news: list[dict], logo
               <div style="margin-top:14px;font-size:13px;color:#9fb6d4;">{html.escape(hero['date_label'])}</div>
             </div>
             <a class="hero-media" href="posts/{hero['id']}.html">
-              <img src="{html.escape(hero['thumb'])}" alt="{html.escape(hero['title'], quote=True)}">
+              <img src="{html.escape(hero['thumb'])}" alt="{html.escape(hero['title'], quote=True)}"
+                   onerror="this.onerror=null; this.src='https://i.ytimg.com/vi/{hero['id']}/hqdefault.jpg';"
+                   onload="if(this.naturalWidth===120){{this.onload=null; this.src='https://i.ytimg.com/vi/{hero['id']}/hqdefault.jpg';}}">
               <span class="play-circle">▶</span>
             </a>
           </div>
@@ -1041,7 +1042,9 @@ def render_index(hero: dict | None, posts: list[dict], tg_news: list[dict], logo
         f"""
         <a class="card" data-category="{p['category']}" href="posts/{p['id']}.html">
           <div class="card-thumb">
-            <img src="{html.escape(p['thumb'])}" alt="{html.escape(p['title'], quote=True)}" loading="lazy">
+            <img src="{html.escape(p['thumb'])}" alt="{html.escape(p['title'], quote=True)}" loading="lazy"
+                 onerror="this.onerror=null; this.src='https://i.ytimg.com/vi/{p['id']}/hqdefault.jpg';"
+                 onload="if(this.naturalWidth===120){{this.onload=null; this.src='https://i.ytimg.com/vi/{p['id']}/hqdefault.jpg';}}">
           </div>
           <div class="card-body">
             <span class="pill {p['category']}">{html.escape(p['category_label'])}</span>
@@ -1201,7 +1204,6 @@ def main() -> None:
     for p in all_posts:
         (POSTS_DIR / f"{p['id']}.html").write_text(render_post_page(p, logo_file), encoding="utf-8")
 
-    # Експортуємо весь архів у dist/news_data.json для пагінації та пошуку на news.html
     (DIST_DIR / "news_data.json").write_text(
         json.dumps(all_tg_news, ensure_ascii=False, separators=(",", ":")),
         encoding="utf-8",
