@@ -3,6 +3,8 @@ import json
 import re
 import shutil
 import time
+from zoneinfo import ZoneInfo
+KYIV_TZ = ZoneInfo("Europe/Kyiv")
 import webbrowser
 import os
 from datetime import datetime
@@ -416,7 +418,7 @@ def fetch_tg_news(limit: int = MAX_TG_PAGE, cache: dict | None = None) -> list[d
 
             try:
                 dt = datetime.fromisoformat(time_el["datetime"].replace("Z", "+00:00"))
-                dt_label = dt.astimezone().strftime("%H:%M, %d.%m")
+                dt_label = datetime.now(KYIV_TZ).strftime("%H:%M, %d.%m")
                 sort_key = dt.isoformat()
             except Exception:
                 dt_label = ""
