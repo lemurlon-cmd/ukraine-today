@@ -1,39 +1,37 @@
 import html
 import json
+import os
 import re
 import shutil
 import time
-from zoneinfo import ZoneInfo
-KYIV_TZ = ZoneInfo("Europe/Kyiv")
-import webbrowser
-import os
 from datetime import datetime, timedelta, timezone
-HISTORY_FILE = Path("news_history.json")
-KEEP_DAYS = 365  # Зберігати історію 1 рік (для тижня просто зміни на 7)
 from difflib import SequenceMatcher
 from pathlib import Path
 from xml.etree import ElementTree as ET
+from zoneinfo import ZoneInfo
 
 import feedparser
 import requests
 from bs4 import BeautifulSoup
 
 # ==================== НАЛАШТУВАННЯ ====================
+KYIV_TZ = ZoneInfo("Europe/Kyiv")
+
 CHANNEL_ID = "UCjAg2-3PgoksLAkYE88S_6g"
 HERO_PLAYLIST_ID = "PL5rBbYZrC6VPODYidNXNFYyEP3HfaYklg"
 
 SITE_NAME = "УКРАЇНА СЬОГОДНІ"
 SITE_TAGLINE = "Незалежне медіа: головне про фронт, політику та ситуацію в країні"
-SITE_URL = "https://tvoy-domen.ua"  # Потім заміниш на свій куплений домен
+SITE_URL = "https://ukraine-today.org"
 YOUTUBE_URL = f"https://www.youtube.com/channel/{CHANNEL_ID}"
 
 MAX_VIDEO_POSTS = 10      # Скільки відео-карток показувати в «Останні новини»
 MAX_TG_SIDEBAR = 6        # Скільки новин показувати у правій колонці на головній
-MAX_TG_PAGE = 12          # Скільки новин показувати у вкладці «Актуальні новини»
+MAX_TG_PAGE = 100         # Скільки новин показувати у вкладці «Актуальні новини» (з історії)
 MAX_POSTS_PER_CHANNEL = 8
+KEEP_DAYS = 365           # Зберігати історію новин 1 рік (для тижня зміни на 7)
 
 # Тільки 4–5 перевірених TG-каналів для сайту (нік_без_@: "Людська назва медіа")
-# Захочеш поміняти — просто відредагуй цей список:
 SITE_TG_SOURCES = {
     "babel": "Бабель",
     "suspilnenews": "Суспільне Новини",
@@ -42,7 +40,6 @@ SITE_TG_SOURCES = {
     "ukrpravda_news": "Українська правда",
 }
 
-# Встав сюди свій ключ Gemini API (між лапками):
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = "gemini-flash-latest"
 
@@ -51,6 +48,7 @@ BASE_DIR = Path(__file__).resolve().parent
 DIST_DIR = BASE_DIR / "dist"
 POSTS_DIR = DIST_DIR / "posts"
 CACHE_FILE = BASE_DIR / "ai_cache.json"
+HISTORY_FILE = BASE_DIR / "news_history.json"
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
@@ -114,6 +112,7 @@ STOPWORDS = {
     "голова", "глава", "підписатися", "надіслати", "новину",
 }
 
+
 def load_history() -> list[dict]:
     if not HISTORY_FILE.exists():
         return []
@@ -130,18 +129,14 @@ def merge_and_save_history(new_items: list[dict]) -> list[dict]:
 
     by_key: dict[str, dict] = {}
     for item in old_items + new_items:
-        # Унікальний ключ: посилання на пост (або заголовок + джерело)
-        key = item.get("url") or f"{item.get('source', '')}|{item.get('title', '')}"
+        key = item.get("url") or f"{item.get('media_name', '')}|{item.get('title', '')}"
         if not key:
             continue
-
-        # Якщо запис уже є, новіший перезапише старіший
         by_key[key] = item
 
-    # Фільтруємо за датою (залишаємо лише не старші за KEEP_DAYS)
     kept = []
     for item in by_key.values():
-        raw_dt = item.get("date") or item.get("published") or ""
+        raw_dt = item.get("sort_key") or item.get("date") or ""
         if raw_dt:
             try:
                 dt = datetime.fromisoformat(str(raw_dt).replace("Z", "+00:00"))
@@ -153,8 +148,7 @@ def merge_and_save_history(new_items: list[dict]) -> list[dict]:
                 pass
         kept.append(item)
 
-    # Сортуємо: найсвіжіші зверху
-    kept.sort(key=lambda x: str(x.get("date") or x.get("published") or ""), reverse=True)
+    kept.sort(key=lambda x: str(x.get("sort_key") or x.get("date") or ""), reverse=True)
 
     HISTORY_FILE.write_text(
         json.dumps(kept, ensure_ascii=False, indent=2),
@@ -367,12 +361,12 @@ def fetch_youtube_rss(feed_url: str, limit: int = 15) -> list[dict]:
         cleaned_desc = clean_description(raw_desc)
         pub_raw = entry.get("published") or ""
         try:
-            dt = datetime.fromisoformat(pub_raw.replace("Z", "+00:00"))
+            dt = datetime.fromisoformat(pub_raw.replace("Z", "+00:00")).astimezone(KYIV_TZ)
             date_label = dt.strftime("%d.%m.%Y · %H:%M")
             date_iso = dt.strftime("%Y-%m-%d")
         except Exception:
             date_label = pub_raw[:16]
-            date_iso = datetime.now().strftime("%Y-%m-%d")
+            date_iso = datetime.now(KYIV_TZ).strftime("%Y-%m-%d")
 
         items.append({
             "id": video_id,
@@ -468,7 +462,7 @@ def fetch_tg_news(limit: int = MAX_TG_PAGE, cache: dict | None = None) -> list[d
 
             try:
                 dt = datetime.fromisoformat(time_el["datetime"].replace("Z", "+00:00"))
-                dt_label = datetime.now(KYIV_TZ).strftime("%H:%M, %d.%m")
+                dt_label = dt.astimezone(KYIV_TZ).strftime("%H:%M, %d.%m")
                 sort_key = dt.isoformat()
             except Exception:
                 dt_label = ""
@@ -517,6 +511,8 @@ def fetch_tg_news(limit: int = MAX_TG_PAGE, cache: dict | None = None) -> list[d
                 cache[cache_key] = {"skip": False, "title": title, "text": snippet}
 
         final_news.append({
+            "url": p["url"],
+            "sort_key": cl["sort_key"],
             "media_name": media_name,
             "sources_count": len(cl["sources"]),
             "title": title,
@@ -685,7 +681,6 @@ a { color: inherit; text-decoration: none; }
 }
 .card-meta { margin-top: auto; font-size: 12px; color: #7c8ca1; padding-top: 8px; border-top: 1px solid #eef2f7; }
 
-/* Права колонка: неклікабельні текстові новини */
 .sidebar {
   background: #fff; border: 1px solid var(--border);
   border-radius: 14px; padding: 18px; position: sticky; top: 76px;
@@ -711,7 +706,6 @@ a { color: inherit; text-decoration: none; }
 }
 .more-news:hover { background: #e2edf9; }
 
-/* Окрема вкладка «Актуальні новини»: чисті текстові картки без переходу в TG */
 .news-page-wrap { max-width: 900px; margin: 0 auto; padding: 28px 20px 64px; }
 .news-card {
   background: #fff; border: 1px solid var(--border); border-radius: 14px;
@@ -789,7 +783,7 @@ def render_header(logo_file: str | None, active_page: str = "home") -> str:
 
 
 def render_footer() -> str:
-    year = datetime.now().year
+    year = datetime.now(KYIV_TZ).year
     return f"""
     <footer>
       <div class="footer-inner">
@@ -841,7 +835,7 @@ def render_post_page(post: dict, logo_file: str | None) -> str:
 
 def render_news_page(tg_news: list[dict], logo_file: str | None) -> str:
     items_html = []
-    for n in tg_news:
+    for n in tg_news[:MAX_TG_PAGE]:
         cat = n["category"]
         cat_label = CATEGORIES.get(cat, "Новини")
         snippet_html = f"<p>{html.escape(n['snippet'])}</p>" if n["snippet"] else ""
@@ -875,7 +869,7 @@ def render_news_page(tg_news: list[dict], logo_file: str | None) -> str:
         <span class="live-dot"></span>
         <h2>Актуальні новини</h2>
       </div>
-      <span style="font-size:13px;color:#6b7c93;">Оновлено: {datetime.now().strftime("%d.%m.%Y %H:%M")}</span>
+      <span style="font-size:13px;color:#6b7c93;">Оновлено: {datetime.now(KYIV_TZ).strftime("%d.%m.%Y %H:%M")}</span>
     </div>
     {body}
   </main>
@@ -983,7 +977,7 @@ def render_index(hero: dict | None, posts: list[dict], tg_news: list[dict], logo
     <section>
       <div class="section-head">
         <h2 id="feedTitle">Останні новини</h2>
-        <span style="font-size:13px;color:#6b7c93;">Оновлено: {datetime.now().strftime("%d.%m.%Y %H:%M")}</span>
+        <span style="font-size:13px;color:#6b7c93;">Оновлено: {datetime.now(KYIV_TZ).strftime("%d.%m.%Y %H:%M")}</span>
       </div>
       <div class="grid" id="postsGrid">
         {"".join(cards_html)}
@@ -1036,7 +1030,7 @@ def write_seo_files(posts: list[dict]) -> None:
         if lastmod:
             ET.SubElement(u, "lastmod").text = lastmod
 
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = datetime.now(KYIV_TZ).strftime("%Y-%m-%d")
     add_url(f"{SITE_URL}/", today)
     add_url(f"{SITE_URL}/news.html", today)
     add_url(f"{SITE_URL}/about.html")
@@ -1071,7 +1065,9 @@ def main() -> None:
     )
 
     print("[3/5] Тягну та переписую новини з 5 обраних каналів...")
-    tg_news = fetch_tg_news(limit=MAX_TG_PAGE, cache=cache)
+    tg_news = fetch_tg_news(limit=30, cache=cache)
+    all_tg_news = merge_and_save_history(tg_news)
+    print(f"  [✓] В історії збережено новин (до {KEEP_DAYS} дн.): {len(all_tg_news)}")
 
     if not hero_list and not channel_list:
         print("[!] Не вдалося отримати відео з YouTube RSS. Перевір інтернет.")
@@ -1097,13 +1093,13 @@ def main() -> None:
     for p in all_posts:
         (POSTS_DIR / f"{p['id']}.html").write_text(render_post_page(p, logo_file), encoding="utf-8")
 
-    (DIST_DIR / "news.html").write_text(render_news_page(tg_news, logo_file), encoding="utf-8")
+    (DIST_DIR / "news.html").write_text(render_news_page(all_tg_news, logo_file), encoding="utf-8")
     (DIST_DIR / "about.html").write_text(render_about_page(logo_file), encoding="utf-8")
     index_path = DIST_DIR / "index.html"
-    index_path.write_text(render_index(hero, feed_posts, tg_news, logo_file), encoding="utf-8")
+    index_path.write_text(render_index(hero, feed_posts, all_tg_news, logo_file), encoding="utf-8")
     write_seo_files(all_posts)
 
-    print(f"[5/5] Готово! Відкриваю сайт: {index_path}")
+    print(f"[5/5] Готово! Сайт зібрано: {index_path}")
 
 
 if __name__ == "__main__":
