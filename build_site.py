@@ -25,11 +25,11 @@ SITE_TAGLINE = "Незалежне медіа: головне про фронт,
 SITE_URL = "https://ukraine-today.org"
 YOUTUBE_URL = f"https://www.youtube.com/channel/{CHANNEL_ID}"
 
-MAX_VIDEO_POSTS = 10      # Скільки відео-карток показувати в «Останні новини»
+MAX_VIDEO_POSTS = 10      # Скільки відео-карток показувати одразу на головній (решта по кнопці)
 MAX_TG_SIDEBAR = 6        # Скільки новин показувати у правій колонці на головній
 NEWS_PER_PAGE = 20        # Скільки новин показувати одразу на news.html (решта по кнопці)
 MAX_POSTS_PER_CHANNEL = 8
-KEEP_DAYS = 365           # Зберігати історію новин 1 рік
+KEEP_DAYS = 365           # Зберігати історію новин і відео 1 рік
 
 SITE_TG_SOURCES = {
     "babel": "Бабель",
@@ -48,6 +48,7 @@ DIST_DIR = BASE_DIR / "dist"
 POSTS_DIR = DIST_DIR / "posts"
 CACHE_FILE = BASE_DIR / "ai_cache.json"
 HISTORY_FILE = BASE_DIR / "news_history.json"
+VIDEOS_HISTORY_FILE = BASE_DIR / "videos_history.json"
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
@@ -60,9 +61,11 @@ CATEGORIES = {
 JUNK_REGEX = re.compile(
     r"(?:#реклама|#промо|#партнерський|\berid\s*:|\bпромокод\b|"
     r"\bпо вопросам рекламы\b|\bпо поводу рекламы\b|\bз питань реклами\b|"
-    r"\bрозіграш\b|\bрозыгрыш\b|\bказино\b|\bставки на спорт\b|"
+    r"\bрозіграш\b|\bрозыгрыш\b|\bказино\b|\bставки на спорт\b|\bbetking\b|"
     r"\bбесплатный вебинар\b|\bбезкоштовний вебінар\b|"
     r"\bкупить со скидкой\b|\bкупити зі знижкою\b|"
+    r"дивіться нас на youtube|підписуйтесь на канал|за цим посиланням|"
+    r"у підсумковому випуску|"
     r"подборка\s+(?:наиболее\s+интересных\s+)?(?:наших\s+)?новост|"
     r"материалы?,?\s+которые\s+вы\s+могли\s+пропустить|"
     r"матеріали,?\s+які\s+ви\s+могли\s+пропустити|"
@@ -72,12 +75,20 @@ JUNK_REGEX = re.compile(
     flags=re.IGNORECASE,
 )
 
+OLD_BAD_HISTORY_REGEX = re.compile(
+    r"(?:прислать контент|надіслати контент|ua\s+insider\s+ua|"
+    r"дивіться нас на youtube|підписуйтесь на канал|за цим посиланням|"
+    r"betking|у підсумковому випуску)",
+    flags=re.IGNORECASE,
+)
+
 TG_TAIL_REGEX = re.compile(
     r"(?:\s*[|•—–\-]\s*|\s+)(?:"
     r"підписатися(?:\s+на\s+[^|\n]+)?|"
     r"подписаться(?:\s+на\s+[^|\n]+)?|"
-    r"надіслати\s+новину(?:\s*\|\s*.*)?|"
-    r"прислать\s+новость(?:\s*\|\s*.*)?|"
+    r"надіслати\s+(?:новину|контент)(?:\s*\|\s*.*)?|"
+    r"прислать\s+(?:новость|контент)(?:\s*\|\s*.*)?|"
+    r"(?:ua\s+)?insider\s+ua.*$|"
     r"бабель\s*$|"
     r"суспільне.*$|"
     r"інсайдер.*$|"
@@ -112,22 +123,33 @@ STOPWORDS = {
 }
 
 
-def load_history() -> list[dict]:
-    if not HISTORY_FILE.exists():
+def smart_truncate(text: str, limit: int) -> str:
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-—–")
+    return (cut or text[:limit]).rstrip() + "…"
+
+
+def load_json_list(path: Path) -> list[dict]:
+    if not path.exists():
         return []
     try:
-        return json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return []
 
 
 def merge_and_save_history(new_items: list[dict]) -> list[dict]:
-    """Об'єднує нові новини зі старими, прибирає дублікати та чистить старше KEEP_DAYS."""
-    old_items = load_history()
+    """Об'єднує нові новини зі старими, чистить сміття, прибирає дублікати та старіше KEEP_DAYS."""
+    old_items = load_json_list(HISTORY_FILE)
     cutoff = datetime.now(timezone.utc) - timedelta(days=KEEP_DAYS)
 
     by_key: dict[str, dict] = {}
     for item in old_items + new_items:
+        blob = f"{item.get('title', '')} {item.get('snippet', '')}"
+        if OLD_BAD_HISTORY_REGEX.search(blob):
+            continue
         key = item.get("url") or f"{item.get('media_name', '')}|{item.get('title', '')}"
         if not key:
             continue
@@ -156,10 +178,54 @@ def merge_and_save_history(new_items: list[dict]) -> list[dict]:
     return kept
 
 
+def merge_and_save_videos_history(new_videos: list[dict]) -> list[dict]:
+    """Об'єднує нові відео-пости зі старими, прибирає дублікати по id та чистить старше KEEP_DAYS."""
+    old_videos = load_json_list(VIDEOS_HISTORY_FILE)
+    cutoff = datetime.now(timezone.utc) - timedelta(days=KEEP_DAYS)
+
+    by_id: dict[str, dict] = {}
+    for v in old_videos + new_videos:
+        vid = v.get("id")
+        if not vid:
+            continue
+        by_id[vid] = v
+
+    kept = []
+    for v in by_id.values():
+        raw_dt = v.get("sort_key") or v.get("date_iso") or ""
+        if raw_dt:
+            try:
+                dt = datetime.fromisoformat(str(raw_dt).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                if dt < cutoff:
+                    continue
+            except ValueError:
+                pass
+        kept.append(v)
+
+    kept.sort(key=lambda x: str(x.get("sort_key") or x.get("date_iso") or ""), reverse=True)
+
+    VIDEOS_HISTORY_FILE.write_text(
+        json.dumps(kept, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return kept
+
+
 def load_cache() -> dict:
     if CACHE_FILE.exists():
         try:
-            return json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+            data = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+            # Прибираємо старі fallback-записи, де залишилось сміття
+            cleaned = {}
+            for k, v in data.items():
+                if k.startswith("tg2:") and isinstance(v, dict) and not v.get("skip"):
+                    blob = f"{v.get('title', '')} {v.get('text', '')}"
+                    if OLD_BAD_HISTORY_REGEX.search(blob):
+                        continue
+                cleaned[k] = v
+            return cleaned
         except Exception:
             return {}
     return {}
@@ -209,8 +275,10 @@ def clean_tg_text(raw: str) -> str:
             m in low
             for m in (
                 "підписатися", "подписаться", "надіслати новину",
-                "прислать новость", "наш телеграм", "наш telegram",
+                "прислать новость", "надіслати контент", "прислать контент",
+                "insider ua", "наш телеграм", "наш telegram",
                 "з питань реклами", "по вопросам рекламы",
+                "дивіться нас на youtube", "підписуйтесь на канал",
             )
         ):
             if "|" in s:
@@ -258,13 +326,16 @@ def clean_description(raw: str) -> str:
 def guess_category(title: str, text: str) -> str:
     blob = f"{title} {text}".lower()
     front_kw = (
-        "зсу", "фронт", "ракет", "дрон", "бпла", "армі", "удар", "ппо",
-        "вдарили", "знищи", "наступ", "окупант", "рф", "росі", "шахед",
-        "авіац", "танк", "артил", "обстріл", "військ", "бій", "перемог", "кордон",
+        "зсу", "всу", "фронт", "ракет", "дрон", "бпла", "армі", "арми",
+        "удар", "ппо", "пво", "вдарили", "знищи", "уничтож", "наступ",
+        "окупант", "оккупант", "рф", "росі", "росси", "шахед", "авіац",
+        "танк", "артил", "обстріл", "обстрел", "військ", "военн", "бій",
+        "перемог", "кордон", "границ", "бригад", "тро", "батальон",
+        "розстріл", "расстрел", "полонен", "пленн", "подразделен", "підрозділ",
     )
     politics_kw = (
         "трамп", "сша", "сенат", "єс", "нато", "санкц", "президент",
-        "дипломат", "переговор", "польщ", "європ", "китай", "путін",
+        "дипломат", "переговор", "польщ", "європ", "китай", "путін", "путин",
         "кремл", "парламент", "уряд", "міністр", "зеленськ", "конгрес", "буданов",
     )
     if any(k in blob for k in front_kw):
@@ -293,9 +364,9 @@ def generate_post_with_gemini(
         prompt = (
             "Ти редактор українського новинного сайту. Повністю перепиши коротку новину "
             "своїми словами грамотною українською мовою як власну замітку медіа.\n"
-            "БЕЗ емодзі, БЕЗ @юзернеймів, БЕЗ згадок Telegram, БЕЗ реклами, БЕЗ вигадування фактів.\n"
+            "БЕЗ емодзі, БЕЗ @юзернеймів, БЕЗ згадок Telegram, БЕЗ реклами, БЕЗ промо YouTube/подкастів, БЕЗ вигадування фактів.\n"
             f"{src_hint}"
-            'Якщо це реклама, спам, розіграш або заклик підписатися — поверни {"skip": true}.\n'
+            'Якщо це реклама, PR фонду/компанії, спам, розіграш, анонс відео або заклик підписатися — поверни {"skip": true}.\n'
             "Інакше поверни ВИКЛЮЧНО валідний JSON:\n"
             '{"skip": false, "title": "чіткий заголовок до 95 символів", "text": "2 речення суті українською"}\n\n'
             f"Текст новини:\n{description[:1400]}"
@@ -320,15 +391,15 @@ def generate_post_with_gemini(
         try:
             r = requests.post(url, json=payload, timeout=60)
             if r.status_code in (429, 503):
-                print(f"  [!] Gemini зайнятий ({r.status_code}), пауза 4 сек...", flush=True)
-                time.sleep(4)
+                print(f"  [!] Gemini зайнятий ({r.status_code}), пауза 5 сек...", flush=True)
+                time.sleep(5)
                 continue
             r.raise_for_status()
             raw_text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
             data = json.loads(raw_text)
             if mode == "video" and data.get("category") not in CATEGORIES:
                 data["category"] = guess_category(title, description)
-            time.sleep(1.0)
+            time.sleep(1.2)
             return data
         except Exception as e:
             if attempt == 1:
@@ -360,12 +431,16 @@ def fetch_youtube_rss(feed_url: str, limit: int = 15) -> list[dict]:
         cleaned_desc = clean_description(raw_desc)
         pub_raw = entry.get("published") or ""
         try:
-            dt = datetime.fromisoformat(pub_raw.replace("Z", "+00:00")).astimezone(KYIV_TZ)
-            date_label = dt.strftime("%d.%m.%Y · %H:%M")
-            date_iso = dt.strftime("%Y-%m-%d")
+            dt_utc = datetime.fromisoformat(pub_raw.replace("Z", "+00:00"))
+            dt_kyiv = dt_utc.astimezone(KYIV_TZ)
+            date_label = dt_kyiv.strftime("%d.%m.%Y · %H:%M")
+            date_iso = dt_kyiv.strftime("%Y-%m-%d")
+            sort_key = dt_utc.astimezone(timezone.utc).isoformat()
         except Exception:
+            now_utc = datetime.now(timezone.utc)
             date_label = pub_raw[:16]
-            date_iso = datetime.now(KYIV_TZ).strftime("%Y-%m-%d")
+            date_iso = now_utc.astimezone(KYIV_TZ).strftime("%Y-%m-%d")
+            sort_key = now_utc.isoformat()
 
         items.append({
             "id": video_id,
@@ -375,6 +450,7 @@ def fetch_youtube_rss(feed_url: str, limit: int = 15) -> list[dict]:
             "url": f"https://www.youtube.com/watch?v={video_id}",
             "date_label": date_label,
             "date_iso": date_iso,
+            "sort_key": sort_key,
         })
     return items
 
@@ -483,6 +559,7 @@ def fetch_tg_news(limit: int = 30, cache: dict | None = None) -> list[dict]:
     )
 
     final_news = []
+    skipped_no_ai = 0
     for cl in clusters[:limit]:
         p = cl["primary"]
         media_name = p["media_name"]
@@ -494,18 +571,19 @@ def fetch_tg_news(limit: int = 30, cache: dict | None = None) -> list[dict]:
             title, snippet = entry["title"], entry["text"]
         else:
             ai_res = generate_post_with_gemini("", p["clean_text"], mode="tg", media_name=media_name)
-            if ai_res:
-                if ai_res.get("skip"):
-                    if cache is not None:
-                        cache[cache_key] = {"skip": True}
-                    continue
-                title = strip_emojis(ai_res.get("title", p["clean_text"][:95]))
-                snippet = strip_emojis(ai_res.get("text", ""))
-            else:
-                parts = re.split(r"(?<=[.!?])\s+", p["clean_text"], maxsplit=1)
-                title = strip_emojis(parts[0])[:110] + ("…" if len(parts[0]) > 110 else "")
-                rest = strip_emojis(parts[1])[:240] if len(parts) > 1 else ""
-                snippet = f"Як повідомляє {media_name}, {rest[0].lower() + rest[1:]}" if rest else ""
+            if not ai_res:
+                # НЕ кешуємо fallback — спробуємо ще раз на наступному запуску
+                skipped_no_ai += 1
+                continue
+            if ai_res.get("skip"):
+                if cache is not None:
+                    cache[cache_key] = {"skip": True}
+                continue
+            title = strip_emojis(ai_res.get("title", "")).strip()
+            snippet = strip_emojis(ai_res.get("text", "")).strip()
+            if not title or len(title) < 12:
+                skipped_no_ai += 1
+                continue
             if cache is not None:
                 cache[cache_key] = {"skip": False, "title": title, "text": snippet}
 
@@ -519,6 +597,9 @@ def fetch_tg_news(limit: int = 30, cache: dict | None = None) -> list[dict]:
             "time_label": cl["time_label"],
             "category": guess_category(title, snippet),
         })
+
+    if skipped_no_ai:
+        print(f"  [!] Відкладено до наступного запуску (Gemini не відповів): {skipped_no_ai}", flush=True)
 
     return final_news
 
@@ -536,16 +617,17 @@ def prepare_post(video: dict, cache: dict) -> dict:
                 "lead": ai_res.get("lead", "").strip(),
                 "paragraphs": [p.strip() for p in ai_res.get("paragraphs", []) if p.strip()],
             }
+            cache[vid] = data
         else:
+            # Тимчасовий fallback — НЕ зберігаємо в ai_cache.json, щоб наступного разу переробив Gemini
             paras = [p.strip() for p in video["raw_desc"].split("\n\n") if p.strip()]
-            lead = paras[0][:220] if paras else ""
+            lead = smart_truncate(paras[0], 220) if paras else ""
             data = {
                 "category": guess_category(video["raw_title"], video["raw_desc"]),
                 "title": video["raw_title"],
                 "lead": lead,
                 "paragraphs": paras if paras else [video["raw_desc"]],
             }
-        cache[vid] = data
 
     return {**video, **data, "category_label": CATEGORIES.get(data["category"], "Новини")}
 
@@ -713,7 +795,7 @@ a { color: inherit; text-decoration: none; }
 }
 .search-bar:focus { outline: 2px solid var(--blue); border-color: transparent; }
 .load-more-btn {
-  display: block; width: 100%; margin-top: 16px; padding: 13px;
+  display: block; width: 100%; margin-top: 18px; padding: 13px;
   background: #fff; color: var(--blue); border: 1px solid var(--blue);
   border-radius: 10px; font-size: 14px; font-weight: 800; cursor: pointer;
 }
@@ -1038,6 +1120,7 @@ def render_index(hero: dict | None, posts: list[dict], tg_news: list[dict], logo
         </section>
         """
 
+    initial_posts = posts[:MAX_VIDEO_POSTS]
     cards_html = [
         f"""
         <a class="card" data-category="{p['category']}" href="posts/{p['id']}.html">
@@ -1054,8 +1137,15 @@ def render_index(hero: dict | None, posts: list[dict], tg_news: list[dict], logo
           </div>
         </a>
         """
-        for p in posts
+        for p in initial_posts
     ]
+
+    show_more_videos = len(posts) > MAX_VIDEO_POSTS
+    more_videos_btn = (
+        f'<button id="loadMoreVideosBtn" class="load-more-btn">Показати ще {min(MAX_VIDEO_POSTS, len(posts) - MAX_VIDEO_POSTS)} відео (усього в архіві: {len(posts)})</button>'
+        if show_more_videos
+        else ""
+    )
 
     sidebar_items = tg_news[:MAX_TG_SIDEBAR]
     if sidebar_items:
@@ -1093,6 +1183,7 @@ def render_index(hero: dict | None, posts: list[dict], tg_news: list[dict], logo
       <div class="grid" id="postsGrid">
         {"".join(cards_html)}
       </div>
+      {more_videos_btn}
     </section>
 
     <aside class="sidebar">
@@ -1107,21 +1198,100 @@ def render_index(hero: dict | None, posts: list[dict], tg_news: list[dict], logo
   {render_footer()}
   <script>
     const buttons = document.querySelectorAll('#catNav button[data-filter]');
-    const cards = document.querySelectorAll('#postsGrid .card');
-    const title = document.getElementById('feedTitle');
+    const gridEl = document.getElementById('postsGrid');
+    const titleEl = document.getElementById('feedTitle');
+    const moreBtn = document.getElementById('loadMoreVideosBtn');
     const labels = {{ all: 'Останні новини', front: 'Фронт', politics: 'Політика', society: 'Ситуація в країні' }};
+    const PAGE_SIZE = {MAX_VIDEO_POSTS};
+    let currentCat = 'all';
+    let shownCount = PAGE_SIZE;
+    let allVideos = null;
 
-    function applyFilter(cat) {{
+    function esc(s) {{
+      return String(s || '').replace(/[&<>"']/g, c => ({{
+        '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+      }}[c]));
+    }}
+
+    function videoCardHTML(p) {{
+      const id = esc(p.id);
+      const cat = esc(p.category || 'society');
+      const catLabel = esc(p.category_label || 'Новини');
+      const thumb = esc(p.thumb || `https://i.ytimg.com/vi/${{id}}/maxresdefault.jpg`);
+      return `<a class="card" data-category="${{cat}}" href="posts/${{id}}.html">
+        <div class="card-thumb">
+          <img src="${{thumb}}" alt="${{esc(p.title)}}" loading="lazy"
+               onerror="this.onerror=null; this.src='https://i.ytimg.com/vi/${{id}}/hqdefault.jpg';"
+               onload="if(this.naturalWidth===120){{this.onload=null; this.src='https://i.ytimg.com/vi/${{id}}/hqdefault.jpg';}}">
+        </div>
+        <div class="card-body">
+          <span class="pill ${{cat}}">${{catLabel}}</span>
+          <h3>${{esc(p.title)}}</h3>
+          <p>${{esc(p.lead)}}</p>
+          <div class="card-meta">${{esc(p.date_label)}}</div>
+        </div>
+      </a>`;
+    }}
+
+    async function ensureVideos() {{
+      if (allVideos !== null) return allVideos;
+      try {{
+        const res = await fetch('videos_data.json');
+        allVideos = await res.json();
+      }} catch (e) {{
+        allVideos = [];
+      }}
+      return allVideos;
+    }}
+
+    function updateMoreBtn(total) {{
+      if (!moreBtn) return;
+      const left = total - shownCount;
+      if (left <= 0) {{
+        moreBtn.style.display = 'none';
+      }} else {{
+        moreBtn.style.display = 'block';
+        moreBtn.textContent = `Показати ще ${{Math.min(PAGE_SIZE, left)}} відео (лишилось: ${{left}})`;
+      }}
+    }}
+
+    async function applyFilter(cat) {{
+      currentCat = cat;
       buttons.forEach(b => b.classList.toggle('active', b.dataset.filter === cat));
+      titleEl.textContent = labels[cat] || 'Останні новини';
+
+      if (allVideos !== null) {{
+        const filtered = cat === 'all' ? allVideos : allVideos.filter(p => p.category === cat);
+        shownCount = PAGE_SIZE;
+        gridEl.innerHTML = filtered.slice(0, shownCount).map(videoCardHTML).join('');
+        updateMoreBtn(filtered.length);
+        return;
+      }}
+
+      const cards = gridEl.querySelectorAll('.card');
       cards.forEach(c => {{
         c.style.display = (cat === 'all' || c.dataset.category === cat) ? 'flex' : 'none';
       }});
-      title.textContent = labels[cat] || 'Останні новини';
+      if (moreBtn) moreBtn.style.display = (cat === 'all') ? 'block' : 'none';
     }}
 
-    buttons.forEach(btn => btn.addEventListener('click', () => {{
+    if (moreBtn) {{
+      moreBtn.addEventListener('click', async () => {{
+        const data = await ensureVideos();
+        const filtered = currentCat === 'all' ? data : data.filter(p => p.category === currentCat);
+        const nextSlice = filtered.slice(shownCount, shownCount + PAGE_SIZE);
+        gridEl.insertAdjacentHTML('beforeend', nextSlice.map(videoCardHTML).join(''));
+        shownCount += nextSlice.length;
+        updateMoreBtn(filtered.length);
+      }});
+    }}
+
+    buttons.forEach(btn => btn.addEventListener('click', async () => {{
       const cat = btn.dataset.filter;
       history.replaceState(null, '', cat === 'all' ? ' ' : '#' + cat);
+      if (cat !== 'all' && allVideos === null && moreBtn) {{
+        await ensureVideos();
+      }}
       applyFilter(cat);
     }}));
 
@@ -1146,7 +1316,7 @@ def write_seo_files(posts: list[dict]) -> None:
     add_url(f"{SITE_URL}/news.html", today)
     add_url(f"{SITE_URL}/about.html")
     for p in posts:
-        add_url(f"{SITE_URL}/posts/{p['id']}.html", p["date_iso"])
+        add_url(f"{SITE_URL}/posts/{p['id']}.html", p.get("date_iso", today))
 
     ET.ElementTree(urlset).write(DIST_DIR / "sitemap.xml", encoding="utf-8", xml_declaration=True)
     (DIST_DIR / "robots.txt").write_text(
@@ -1172,7 +1342,7 @@ def main() -> None:
 
     print("[2/5] Тягну останні відео з каналу...")
     channel_list = fetch_youtube_rss(
-        f"https://www.youtube.com/feeds/videos.xml?channel_id={CHANNEL_ID}", limit=MAX_VIDEO_POSTS + 3
+        f"https://www.youtube.com/feeds/videos.xml?channel_id={CHANNEL_ID}", limit=MAX_VIDEO_POSTS + 5
     )
 
     print("[3/5] Тягну та переписую новини з 5 обраних каналів...")
@@ -1187,22 +1357,41 @@ def main() -> None:
     hero_raw = hero_list[0] if hero_list else channel_list[0]
     hero = prepare_post(hero_raw, cache)
 
-    feed_posts = []
+    new_prepared = [hero]
     seen_ids = {hero["id"]}
     for v in channel_list:
         if v["id"] in seen_ids:
             continue
         seen_ids.add(v["id"])
-        feed_posts.append(prepare_post(v, cache))
-        if len(feed_posts) >= MAX_VIDEO_POSTS:
-            break
+        new_prepared.append(prepare_post(v, cache))
 
     save_cache(cache)
 
-    print("[4/5] Генерую HTML-сторінки (index, news, about, пости), news_data.json та sitemap.xml...")
-    all_posts = [hero] + feed_posts
-    for p in all_posts:
+    all_videos_history = merge_and_save_videos_history(new_prepared)
+    print(f"  [✓] В історії збережено відео-постів (до {KEEP_DAYS} дн.): {len(all_videos_history)}")
+
+    feed_posts = [v for v in all_videos_history if v["id"] != hero["id"]]
+
+    print("[4/5] Генерую HTML-сторінки (index, news, about, пости), JSON та sitemap.xml...")
+    for p in all_videos_history:
         (POSTS_DIR / f"{p['id']}.html").write_text(render_post_page(p, logo_file), encoding="utf-8")
+
+    videos_index_data = [
+        {
+            "id": p["id"],
+            "title": p.get("title", ""),
+            "lead": p.get("lead", ""),
+            "category": p.get("category", "society"),
+            "category_label": p.get("category_label", "Новини"),
+            "thumb": p.get("thumb", f"https://i.ytimg.com/vi/{p['id']}/maxresdefault.jpg"),
+            "date_label": p.get("date_label", ""),
+        }
+        for p in feed_posts
+    ]
+    (DIST_DIR / "videos_data.json").write_text(
+        json.dumps(videos_index_data, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
 
     (DIST_DIR / "news_data.json").write_text(
         json.dumps(all_tg_news, ensure_ascii=False, separators=(",", ":")),
@@ -1213,7 +1402,7 @@ def main() -> None:
     (DIST_DIR / "about.html").write_text(render_about_page(logo_file), encoding="utf-8")
     index_path = DIST_DIR / "index.html"
     index_path.write_text(render_index(hero, feed_posts, all_tg_news, logo_file), encoding="utf-8")
-    write_seo_files(all_posts)
+    write_seo_files(all_videos_history)
 
     print(f"[5/5] Готово! Сайт зібрано: {index_path}")
 
